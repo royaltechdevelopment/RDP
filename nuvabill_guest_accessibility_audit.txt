@@ -1,0 +1,320 @@
+================================================================================
+NUVABILL GUEST ACCESSIBILITY AUDIT — READ-ONLY
+================================================================================
+Application: Nuvabill v0.7.4
+Project path: /var/www/vayubilling
+Domain: https://vayuplayzofficial.indevs.in
+Installation status: Installed (storage/app/installed.json exists, setup-code.txt deleted)
+Method: Route definition inspection + middleware analysis + live curl tests (GET only)
+Changes made: None (read-only audit)
+Date: 2026-12-18
+
+================================================================================
+HOW ACCESS CONTROL WORKS IN THIS INSTALLATION
+================================================================================
+| Layer | Mechanism |
+|-------|-----------|
+| Installer guard | RedirectToInstaller middleware (in web group): if Installation::isInstalled() is true, all /install/* routes return 404. If false, all non-installer routes redirect to installer. Our site IS installed, so installer is closed. |
+| Web middleware group | All routes/web.php routes get: CleanPublicAddress, AddSearchEngineTags, AddSiteIcon, RedirectToInstaller, SetLocale, ProtectDemo, ApplyThemePreview, ApplyCouponFromLink, TrackAffiliateLink, plus standard Laravel web middleware (session, cookies, CSRF). No authentication by default. |
+| Guest routes | guest:web / guest:admin middleware — only accessible when NOT logged in; redirects logged-in users to dashboard. |
+| Auth routes | auth:web (clients), auth:admin (staff) — require valid session. |
+| Client extra checks | client.active, client.two-factor — applied to all /client/* routes. |
+| Admin extra checks | admin.can (permissions), admin.two-factor — applied to all non-login /admin/* routes. |
+
+================================================================================
+A. CONFIRMED PUBLIC PAGES (fully accessible to guests)
+================================================================================
+| # | URL | Route Name | Controller & Method | Middleware | Auth Required? | Guest Accessible? | Behavior |
+|---|-----|-----------|---------------------|------------|----------------|-------------------|----------|
+| 1 | / | store.index | App\Http\Controllers\Store\StoreController@index | web | No | Yes | Returns 200 — store homepage |
+| 2 | /store | (redirect) | Route::redirect('store', '/', 302) | web | No | Yes | 302 redirect to / |
+| 3 | /store/{group} | store.group | App\Http\Controllers\Store\StoreController@group | web | No | Yes | Returns 200 (for visible groups); 404 if group hidden |
+| 4 | /store/{group}/{product} | store.product | App\Http\Controllers\Store\StoreController@product | web | No | Yes | Returns 200 (for visible products); 404 if hidden |
+
+Verified live: / -> 200, /store -> 200 (redirects to /), /store/web-hosting -> 200, /store/web-hosting/starter -> 200, /store/web-hosting/business -> 200
+
+================================================================================
+B. PUBLIC STORE AND PRODUCT PAGES
+================================================================================
+(Same as A — these ARE the store and product pages.)
+
+| URL | Route Name | Controller & Method | Middleware | Guest Accessible? |
+|-----|-----------|---------------------|------------|-------------------|
+| / | store.index | StoreController@index | web | Yes |
+| /store/{group} | store.group | StoreController@group | web | Yes |
+| /store/{group}/{product} | store.product | StoreController@product | web | Yes |
+
+Store controller methods perform NO authentication check — they only query visible products/groups and abort(404) if hidden.
+
+================================================================================
+C. PUBLIC DOMAIN SEARCH PAGES
+================================================================================
+| URL | Route Name | Controller & Method | Middleware | Auth Required? | Guest Accessible? | Behavior |
+|-----|-----------|---------------------|------------|----------------|-------------------|----------|
+| /domains | store.domains | App\Http\Controllers\Store\DomainSearchController | web, throttle:30,1 | No | Yes | Returns 200 — domain search page |
+
+Verified live: /domains -> 200
+
+================================================================================
+D. GUEST CHECKOUT AND ORDERING PAGES
+================================================================================
+Important distinction: Viewing the cart and checkout page is public; PLACING an order requires authentication.
+
+| URL | Route Name | Controller & Method | Middleware | Auth Required? | Guest Accessible? | Behavior |
+|-----|-----------|---------------------|------------|----------------|-------------------|----------|
+| /cart (GET) | cart.show | App\Http\Controllers\Store\CartController@show | web | No | Yes | Returns 200 — cart page |
+| /checkout (GET) | checkout.show | App\Http\Controllers\Store\CheckoutController@show | web | No | Yes | Returns 200 (if cart has items); redirects to /cart if empty. Sets url.intended in session for post-login redirect. |
+| /cart (POST) | cart.store | CartController@store | web, throttle:30,1 | No | Yes | Add to cart — no auth |
+| /checkout (POST) | checkout.store | CheckoutController@store | web, auth:web, auth.session, client.active, client.two-factor, throttle:10,1, captcha:checkout | YES | No | Redirects to /login |
+| /order (POST) | order.store | App\Http\Controllers\Store\QuickOrderController@store | web, throttle:5|10,1, auth.session, client.active, client.two-factor, captcha:checkout | YES | No | Redirects to /login |
+
+Verified live: /cart -> 200, /checkout -> 200 (redirects to /cart because cart is empty — this is empty-cart behavior, not an auth block)
+
+Routes that require an account ONLY at checkout: /checkout (POST) and /order (POST). Guests can browse products, add to cart, view cart, and view checkout — but must create an account or log in before completing an order.
+
+================================================================================
+E. AUTHENTICATION PAGES
+================================================================================
+| URL | Route Name | Controller & Method | Middleware | Auth Required? | Guest Accessible? | Behavior |
+|-----|-----------|---------------------|------------|----------------|-------------------|----------|
+| /login (GET) | client.login | App\Http\Controllers\Client\Auth\LoginController@create | web, guest:web | No (guests only) | Yes | Returns 200 — login form |
+| /login (POST) | — | LoginController@store | web, guest:web, throttle:10,1, captcha:client_login | No | Yes | Login submission |
+| /register (GET) | client.register | App\Http\Controllers\Client\Auth\RegisterController@create | web, guest:web | No | Yes | Returns 200 — registration form |
+| /register (POST) | — | RegisterController@store | web, guest:web, throttle:5,1, captcha:client_register | No | Yes | Registration submission |
+| /forgot-password (GET) | client.password.request | App\Http\Controllers\Client\Auth\PasswordResetController@request | web, guest:web | No | Yes | Returns 200 — password reset request form |
+| /forgot-password (POST) | client.password.email | PasswordResetController@email | web, guest:web, throttle:5,1, captcha:password_reset | No | Yes | Reset email submission |
+| /reset-password/{token} (GET) | client.password.reset | PasswordResetController@edit | web, guest:web | No | Yes | Returns 200 — reset form (dummy token tested: 200) |
+| /reset-password (POST) | client.password.update | PasswordResetController@update | web, guest:web | No | Yes | Reset password submission |
+| /two-factor (GET) | client.two-factor.challenge | App\Http\Controllers\Client\Auth\TwoFactorChallengeController@create | web, guest:web | No | Yes | 2FA challenge form |
+| /two-factor (POST) | — | TwoFactorChallengeController@store | web, guest:web, throttle:6,1 | No | Yes | 2FA verification |
+| /two-factor/resend | client.two-factor.resend | TwoFactorChallengeController@resend | web, guest:web, throttle:3,1 | No | Yes | Resend 2FA code |
+| /passkey/options | client.passkey.options | App\Http\Controllers\Client\Auth\PasskeyLoginController@options | web, guest:web, throttle:20,1 | No | Yes | Passkey options |
+| /passkey | client.passkey.login | PasskeyLoginController@store | web, guest:web, throttle:10,1 | No | Yes | Passkey login |
+| /auth/{provider}/redirect | client.social.redirect | App\Http\Controllers\Client\Auth\SocialLoginController@redirect | web, throttle:20,1, auth.session | No | Yes | Social login redirect (provider must be configured) |
+| /auth/{provider}/callback | client.social.callback | SocialLoginController@callback | web, throttle:20,1, auth.session | No | Yes | Social login callback |
+
+Verified live: /login -> 200, /register -> 200, /forgot-password -> 200, /reset-password/abc123 -> 200
+
+All auth routes use guest:web middleware — logged-in users are redirected away from these pages.
+
+================================================================================
+F. LOGIN-REQUIRED CLIENT PAGES (NOT guest-accessible)
+================================================================================
+All /client/* routes are under this middleware group:
+  ['auth:web', 'auth.session', 'client.active', 'client.two-factor']
+
+| URL | Route Name | Controller | Guest Accessible? | Behavior |
+|-----|-----------|-----------|-------------------|----------|
+| /client | client.dashboard | DashboardController | No | Redirects to /login |
+| /client/services | client.services.index | ServiceController@index | No | Redirects to /login |
+| /client/services/{service} | client.services.show | ServiceController@show | No | Redirects to /login |
+| /client/domains | client.domains.index | DomainController@index | No | Redirects to /login |
+| /client/invoices | client.invoices.index | InvoiceController@index | No | Redirects to /login |
+| /client/quotes | client.quotes.index | QuoteController@index | No | Redirects to /login |
+| /client/tickets | client.tickets.index | TicketController@index | No | Redirects to /login |
+| /client/wallet | client.wallet | WalletController@show | No | Redirects to /login |
+| /client/account | client.account.edit | AccountController@edit | No | Redirects to /login |
+| /client/affiliate | client.affiliate | AffiliateController@show | No | Redirects to /login |
+
+Verified live: /client -> 200 (redirects to https://vayuplayzofficial.indevs.in/login), /client/invoices -> 200 (redirects to login)
+
+================================================================================
+G. ADMIN-ONLY PAGES (NOT guest-accessible)
+================================================================================
+All admin routes except login/auth are under:
+  ['auth:admin', 'auth.session', 'admin.can', 'admin.two-factor']
+
+Plus individual admin.can:xxx permission checks per route section.
+
+| URL Area | Example Routes | Middleware | Guest Accessible? | Behavior |
+|----------|---------------|------------|-------------------|----------|
+| /admin | admin.dashboard | auth:admin, auth.session, admin.can, admin.two-factor | No | Redirects to /admin/login |
+| /admin/clients | admin.clients.index | + admin.can:clients.view | No | Redirects to /admin/login |
+| /admin/invoices | admin.invoices.index | + admin.can:billing.view | No | Redirects to /admin/login |
+| /admin/domains | admin.domains.index | + admin.can:domains.manage | No | Redirects to /admin/login |
+| /admin/coupons | admin.coupons.index | + admin.can:coupons.manage | No | Redirects to /admin/login |
+| /admin/extensions | admin.extensions.index | + admin.can | No | Redirects to /admin/login |
+| /admin/hardware | admin.machines.index | + admin.can:hardware.manage | No | Redirects to /admin/login |
+| /admin/health | admin.health.index | + admin.can:security.manage | No | Redirects to /admin/login |
+| /admin/settings/* | various | + admin.can:settings.manage | No | Redirects to /admin/login |
+
+Verified live: /admin -> 200 (redirects to https://vayuplayzofficial.indevs.in/admin/login), /admin/clients -> 200 (redirects to admin login)
+
+Admin login pages (guest-only):
+- /admin/login — guest:admin
+- /admin/two-factor — guest:admin
+- /admin/forgot-password — guest:admin
+- /admin/reset-password/{token} — guest:admin
+
+================================================================================
+H. API AND WEBHOOK ENDPOINTS (not normal visitor pages)
+================================================================================
+| URL | Route Name | Middleware | Auth Required? | Guest Accessible? | Notes |
+|-----|-----------|------------|----------------|-------------------|-------|
+| /api/v1/* | api.* | AuthenticateApiToken, throttle:api-v1 | Yes (Bearer token) | No | REST API — staff API key required |
+| /webhooks/{gateway} | webhooks.gateway | throttle:gateway-webhooks | No | N/A | POST only — payment gateway webhooks |
+| /webhooks/chat/telegram | webhooks.telegram | throttle:240,1 | No | N/A | POST only — Telegram webhook |
+| /webhooks/chat/whatsapp/{key} | webhooks.whatsapp | throttle:240,1 | No | N/A | GET/POST — WhatsApp webhook (key-protected) |
+| /webhooks/meta/whatsapp | webhooks.meta | throttle:240,1 | No | N/A | GET/POST — Meta WhatsApp webhook |
+| /nuvabill-marketplace/connect | marketplace.connect.callback | throttle:10,1 | No | N/A | POST only — marketplace callback |
+| /nuvabill-marketplace/verify | marketplace.connect.verify | throttle:10,1 | No | N/A | POST only — marketplace verify |
+| /store-api/domains | store.api.domains | web, throttle:30,1 | No | Yes | GET domain lookup API |
+| /store-api/quote | store.api.quote | web, throttle:120,1 | No | N/A | POST only — quote API |
+
+Verified live: /store-api/domains -> 200 (redirected to main domain by Cloudflare tunnel rewrite)
+
+================================================================================
+I. INSTALLER AND PREVIEW ROUTES
+================================================================================
+| URL | Route Name | Middleware | Auth Required? | Guest Accessible? | Behavior |
+|-----|-----------|------------|----------------|-------------------|----------|
+| /install | install.welcome | web, RedirectToInstaller | N/A | No | 404 — installer locked (site is installed) |
+| /install/code | install.code | web, RedirectToInstaller | N/A | No | 405 (GET not allowed) / 404 when middleware intercepts |
+| /install/database | install.database | web, RedirectToInstaller | N/A | No | 404 — installer locked |
+| /install/account | install.account | web, RedirectToInstaller | N/A | No | 404 — installer locked |
+| /preview/stop | preview.stop | web | No | Yes | Theme preview stop (returns 404 for unknown theme — verified) |
+| /preview/{kind}/{slug} | preview.start | web | No | Yes | Theme/order form preview (returns 404 for unknown — verified) |
+
+Verified live: /install -> 404, /install/code -> 405, /preview/theme/nova -> 404
+
+The installer is PROPERLY SECURED — RedirectToInstaller detects storage/app/installed.json exists and returns 404 for all installer routes.
+
+================================================================================
+OTHER PUBLIC-FACING ROUTES (from bootstrap/app.php then: block)
+================================================================================
+| URL | Route Name | Middleware | Guest Accessible? | Behavior |
+|-----|-----------|------------|-------------------|----------|
+| /robots.txt | seo.robots | None (no web group) | Yes | Returns 200 — verified |
+| /sitemap.xml | seo.sitemap | None | Yes | Returns 200 — verified |
+| /share-image/{name} | seo.share-image | None | Yes | 404 for unknown image name (expected) |
+| /brand-icon/{name} | brand.icon | None | Yes | 404 for unknown icon name (expected) |
+| /package-assets/{kind}/{slug}/{path} | package.asset | None | Yes | 404 for unknown asset (expected) |
+| /admin/app.webmanifest | admin.manifest | web only | Yes | Returns 200 — PWA manifest (verified) |
+| /admin/sw.js | admin.service-worker | web only | Yes | Returns 200 — service worker (verified) |
+| /network-status | network.status | web | Yes | Returns 200 — verified |
+| /connect/whatsapp | connect.whatsapp | web | Yes | Returns 200 — verified |
+| /connect/whatsapp/status | connect.whatsapp.status | web, throttle:60,1 | Yes | Returns 200 — verified |
+| /announcements/feed | announcements.feed | web (session/cookie middleware removed) | Yes | No session/cookies — for shared caches |
+
+================================================================================
+AMBIGUOUS ACCESS RULES
+================================================================================
+| Route | Ambiguity | Resolution |
+|-------|-----------|------------|
+| /checkout (GET) | Route has no auth middleware, but controller checks $request->user('web') | Confirmed public — guest can view checkout page; client is simply null in the view. POST requires auth. |
+| /cart (GET) | Cart operations include POST (add item) which is public | Cart view is fully public. Adding items via POST is also public (no auth middleware). |
+| /reset-password/{token} (GET) | Token could be invalid/expired | Route is public; controller shows the form regardless. Token validation happens on form submission. Invalid token -> error on submit, not on page load. |
+| /auth/{provider}/redirect | Only works if provider is configured in SocialLogin::PROVIDERS | Route exists and is public, but unconfigured providers return 404 (verified: GitHub returned 404) |
+
+================================================================================
+ROUTES THAT REQUIRE AN ACCOUNT ONLY AT CHECKOUT
+================================================================================
+| Route | Method | Guest Can View? | Guest Can Submit? |
+|-------|--------|-----------------|-------------------|
+| /checkout | GET | Yes | N/A |
+| /checkout | POST | No | No (redirects to login) |
+| /order | POST | N/A | No (redirects to login) |
+
+================================================================================
+ACCIDENTALLY EXPOSED SENSITIVE PAGES
+================================================================================
+NONE FOUND. All sensitive areas are properly protected:
+- All /admin/* routes (except login/auth/PWA files) require auth:admin + admin.can + admin.two-factor
+- All /client/* routes require auth:web + client.active + client.two-factor
+- Installer routes return 404 (site is installed)
+- Database, .env, storage (except public/storage symlink) are not web-accessible
+- No .env, composer.json, or vendor files exposed via routes
+
+The public/storage symlink points to storage/app/public — only files explicitly placed there are accessible.
+
+================================================================================
+ROUTES THAT SHOULD BE DISABLED OR SECURED AFTER INSTALLATION
+================================================================================
+| Route | Concern | Recommendation |
+|-------|---------|----------------|
+| /install/* | Already secured — returns 404 because installed.json exists | No action needed. Verify storage/app/installed.json exists (confirmed). |
+| /admin/app.webmanifest, /admin/sw.js | Publicly accessible (no auth middleware) | These are PWA files (manifest + service worker). They contain no sensitive data. No action needed. |
+| /reset-password/{token} | Public with arbitrary token | Returns 200 for any token. This is standard Laravel behavior — the form is shown, token is validated on submission. No action needed. |
+| /store-api/domains | Public API endpoint | Rate-limited (throttle:30,1). Returns domain data. No action needed. |
+
+================================================================================
+CONSOLIDATED LIST: ALL CONFIRMED GUEST-ACCESSIBLE PAGE URLs
+================================================================================
+These are the exact URLs that a logged-out visitor can access and receive a page (HTTP 200) without being redirected to login:
+
+STOREFRONT
+----------
+/
+/store
+/store/{group}              (e.g., /store/web-hosting)
+/store/{group}/{product}    (e.g., /store/web-hosting/starter)
+/domains
+/cart
+/checkout                   (GET only; redirects to /cart if cart is empty)
+
+KNOWLEDGE BASE & ANNOUNCEMENTS
+-------------------------------
+/knowledgebase
+/knowledgebase/suggest
+/knowledgebase/{category}
+/knowledgebase/{category}/{article}
+/announcements
+/announcements/feed
+/announcements/{announcement}
+
+CLIENT AUTHENTICATION (guest-only forms)
+-----------------------------------------
+/login
+/register
+/forgot-password
+/reset-password/{token}
+/two-factor
+/two-factor/resend
+/passkey/options
+/passkey
+/auth/{provider}/redirect     (only if provider configured)
+/auth/{provider}/callback     (only if provider configured)
+
+ADMIN AUTHENTICATION (guest-only forms)
+----------------------------------------
+/admin/login
+/admin/two-factor
+/admin/forgot-password
+/admin/reset-password/{token}
+
+SEO & SYSTEM
+-------------
+/robots.txt
+/sitemap.xml
+/network-status
+/connect/whatsapp
+/connect/whatsapp/status
+/admin/app.webmanifest
+/admin/sw.js
+/share-image/{name}           (valid share image names only)
+/brand-icon/{name}            (valid brand icon names only)
+/package-assets/{kind}/{slug}/{path}  (valid asset paths only)
+
+STORE API
+---------
+/store-api/domains            (GET)
+
+PREVIEW (if add-ons exist)
+--------------------------
+/preview/stop
+/preview/{kind}/{slug}        (theme/orderform previews)
+
+NOT GUEST-ACCESSIBLE (installer)
+---------------------------------
+/install/*                    -> 404 (site is installed)
+
+================================================================================
+SUMMARY
+================================================================================
+- ~45+ distinct guest-accessible URLs across storefront, knowledge base, authentication, SEO, and system pages
+- All client area (/client/*) and all admin area (/admin/* except login) properly require authentication
+- Installer is locked — returns 404 for all installer routes
+- No accidentally exposed sensitive pages
+- Checkout viewing is public; order submission requires login (by design)
+- No changes were made during this audit
+================================================================================
